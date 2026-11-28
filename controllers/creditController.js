@@ -24,7 +24,7 @@ const nameExpr = (key) => ({
 
 // If this cashier already has a customer with that name (any case), reuse the
 // stored spelling so every bill lands under one name.
-const canonicalName = async (userId, typed) => {
+export const canonicalName = async (userId, typed) => {
   const prior = await CreditRecord.findOne({ createdBy: userId, ...nameExpr(nameKey(typed)) })
     .sort({ createdAt: -1 })
     .select("customerName");
@@ -33,7 +33,7 @@ const canonicalName = async (userId, typed) => {
 
 // "2026-12-05" -> end of that day in Kenya time, so a bill is only
 // "overdue" once the whole due day has passed.
-const parseDueDate = (value) => {
+export const parseDueDate = (value) => {
   if (!value) return null;
   const d = /^\d{4}-\d{2}-\d{2}$/.test(value)
     ? new Date(`${value}T23:59:59.999+03:00`)
