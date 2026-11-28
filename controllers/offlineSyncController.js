@@ -1,30 +1,12 @@
-// controllers/offlineSyncController.js
 import { finalizeSale } from "../utils/finalizeSale.js";
 import { logStart, logSuccess } from "../utils/requestLogger.js";
 
-// @desc    Replays a backlog of sales that were rung up while a device had
-//          no connection. Each sale is processed independently — one bad
-//          line in the batch doesn't take the rest down with it — and the
-//          response reports a result per sale so the client knows exactly
-//          which queue entries are safe to clear and which need to stay
-//          queued (or be surfaced to a manager) for another attempt.
-//
-//          Offline mode only supports CASH payments — anything else needs a
-//          live network step (M-Pesa STK push, till confirmation) that
-//          simply can't happen with no connection, so those payment methods
-//          are blocked at checkout time on the client and never reach here.
-//
-//          Every sale MUST carry its own clientSaleId (generated on-device
-//          the instant checkout was tapped, before the request was ever
-//          attempted) — this is what makes it safe to call this endpoint
-//          more than once with the same backlog if a sync gets interrupted
-//          partway through.
+const hasMoney = (c) =>
+  c && ["amountPaid", "cashAmount", "tillAmount", "rewardAmount"].some((k) => Number(c[k]) > 0);
+
 // @route   POST /api/orders/sync-batch
-// @body    { sales: [{ clientSaleId, items, branch, customer, customerName, soldAt, shiftId, cashPayment: { amountPaid } }, ...] }
-// @access  Protected — cashier, branchManager, admin
-//          (deliberately NOT gated by requireOpenShift — these sales already
-//          happened under a shift that was open on the device at the time;
-//          by the time they sync, that shift may have legitimately closed)
+// Replays offline sales. Supports cash / till / both / reward / credit.
+// M-Pesa prompt still needs a live connection and never reaches here.
 export const syncOfflineOrders = async (req, res, next) => {
   try {
     const { sales } = req.body;
@@ -37,35 +19,38 @@ export const syncOfflineOrders = async (req, res, next) => {
     const io = req.app.get("io");
     const results = [];
 
-    // Sequential on purpose — these hit the same products/stock as each
-    // other and as anything happening live right now. Running them in
-    // parallel would let two lines in the same batch race on the same
-    // product's stock instead of deducting in a predictable order.
+    // Sequential on purpose: same products/stock, predictable FIFO order.
     for (const sale of sales) {
-      const { clientSaleId, items, branch, customer, customerName, soldAt, shiftId, cashPayment } = sale;
+      const {
+        clientSaleId, items, branch, customer, customerName, soldAt,
+        shiftId, cashPayment, credit, rewardIdentifier,
+      } = sale;
 
       if (!clientSaleId) {
         results.push({ clientSaleId: null, status: "failed", error: "Missing clientSaleId — cannot sync a sale without an idempotency key" });
         continue;
       }
-      if (!cashPayment || !cashPayment.amountPaid) {
-        results.push({ clientSaleId, status: "failed", error: "Offline sales must include cash payment details — this method isn't supported offline" });
+
+      const isCredit = !!String(credit?.customerName || "").trim();
+      if (isCredit && cashPayment && hasMoney(cashPayment)) {
+        results.push({ clientSaleId, status: "failed", error: "A sale cannot be both credit and paid" });
+        continue;
+      }
+      if (!isCredit && !hasMoney(cashPayment)) {
+        results.push({ clientSaleId, status: "failed", error: "Offline sales need payment details or a credit customer" });
         continue;
       }
 
       try {
-        const { order, receipt, isDuplicate, stockDiscrepancy } = await finalizeSale({
-          items,
-          branch,
+        const { order, receipt, isDuplicate, stockDiscrepancy, warnings } = await finalizeSale({
+          items, branch,
           cashierId: req.user._id,
-          customer,
-          customerName,
-          soldAt,
-          shiftId,
-          clientSaleId,
-          allowNegativeStock: true, // this sale already happened — never reject it for stock that's since run out
+          customer, customerName, soldAt, shiftId, clientSaleId,
+          allowNegativeStock: true,
           syncedFromOffline: true,
-          cashPayment,
+          cashPayment: isCredit ? undefined : cashPayment,
+          credit: isCredit ? credit : undefined,
+          rewardIdentifier,
           io,
         });
 
@@ -75,6 +60,7 @@ export const syncOfflineOrders = async (req, res, next) => {
           orderId: order._id,
           receiptId: receipt?._id || null,
           stockDiscrepancy,
+          warnings: warnings || [],
         });
       } catch (error) {
         results.push({ clientSaleId, status: "failed", error: error.message });
@@ -86,9 +72,10 @@ export const syncOfflineOrders = async (req, res, next) => {
       duplicate: results.filter((r) => r.status === "duplicate").length,
       failed: results.filter((r) => r.status === "failed").length,
       discrepancies: results.filter((r) => r.stockDiscrepancy).length,
+      warnings: results.flatMap((r) => r.warnings || []),
     };
 
-    logSuccess("offlineSync", "Batch replay complete", summary);
+    logSuccess("offlineSync", "Batch replay complete", { ...summary, warnings: summary.warnings.length });
     res.json({ results, summary });
   } catch (error) {
     next(error);
