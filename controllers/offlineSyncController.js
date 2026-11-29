@@ -1,8 +1,20 @@
+import Shift from "../models/Shift.js";
 import { finalizeSale } from "../utils/finalizeSale.js";
 import { logStart, logSuccess } from "../utils/requestLogger.js";
 
 const hasMoney = (c) =>
   c && ["amountPaid", "cashAmount", "tillAmount", "rewardAmount"].some((k) => Number(c[k]) > 0);
+
+// Who was actually at the till when the sale happened? The owner of the shift
+// it was rung up under — NOT whoever is logged in when the queue syncs (another
+// cashier may have logged in on that device since). Falls back to the logged-in
+// user when there is no shift, it can't be found, or it belongs to another branch.
+const resolveCashierId = async (shiftId, branch, fallbackUserId) => {
+  if (!shiftId) return fallbackUserId;
+  const shift = await Shift.findById(shiftId).select("openedBy branch").lean().catch(() => null);
+  if (shift && String(shift.branch) === String(branch)) return shift.openedBy;
+  return fallbackUserId;
+};
 
 // @route   POST /api/orders/sync-batch
 // Replays offline sales. Supports cash / till / both / reward / credit.
@@ -42,9 +54,11 @@ export const syncOfflineOrders = async (req, res, next) => {
       }
 
       try {
+        const cashierId = await resolveCashierId(shiftId, branch, req.user._id);
+
         const { order, receipt, isDuplicate, stockDiscrepancy, warnings } = await finalizeSale({
           items, branch,
-          cashierId: req.user._id,
+          cashierId,
           customer, customerName, soldAt, shiftId, clientSaleId,
           allowNegativeStock: true,
           syncedFromOffline: true,
