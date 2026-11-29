@@ -87,16 +87,21 @@ export const addItemsToReceipt = async (req, res, next) => {
 // @desc    Cancel a bill that was started but never paid — e.g. the cashier
 //          closed the payment popup, or the browser tab/window was closed,
 //          before any money changed hands. Restocks every line and marks
-//          both the receipt and its order as voided/cancelled. Only allowed
-//          while status is "unpaid" and nothing has been paid yet — once
-//          even a partial payment lands, this must go through the
-//          manager-approved void-request flow instead.
+//          the receipt "cancelled" and its order "cancelled".
+//
+//          "cancelled" is NOT "voided": a cancelled bill never had any money
+//          on it, so it stays out of void counts, the Z-report and the
+//          dashboard's voided totals. A VOIDED bill is one that had payments
+//          recorded and was reversed through the manager-approved
+//          void-request flow. Only allowed while status is "unpaid" and
+//          nothing has been paid yet — once even a partial payment lands,
+//          this must go through that void-request flow instead.
 //
 //          Safe against double taps / two tabs: the receipt is CLAIMED with a
-//          single atomic findOneAndUpdate (unpaid -> voided) inside the same
-//          transaction as the restock. Only the request that wins the claim
-//          restocks; the loser finds nothing to claim and restocks nothing.
-//          If the transaction fails, the claim rolls back with it.
+//          single atomic findOneAndUpdate (unpaid -> cancelled) inside the
+//          same transaction as the restock. Only the request that wins the
+//          claim restocks; the loser finds nothing to claim and restocks
+//          nothing. If the transaction fails, the claim rolls back with it.
 // @route   POST /api/receipts/:id/cancel
 // @access  Protected — cashier, branchManager, admin
 export const cancelUnpaidReceipt = async (req, res, next) => {
@@ -123,9 +128,8 @@ export const cancelUnpaidReceipt = async (req, res, next) => {
         },
         {
           $set: {
-            status: "voided",
-            voidedAt: new Date(),
-            voidReason: "Checkout abandoned before payment",
+            status: "cancelled",
+            cancelledAt: new Date(),
           },
         },
         { new: true, session }
@@ -149,12 +153,12 @@ export const cancelUnpaidReceipt = async (req, res, next) => {
 
     if (!receipt) {
       // Work out why the claim failed, so the caller gets a useful answer.
-      const existing = await Receipt.findById(id).select("status amountPaid mpesaStatus voidReason");
+      const existing = await Receipt.findById(id).select("status amountPaid mpesaStatus");
       if (!existing) {
         console.warn(`[receiptMgmt] ⚠️ Receipt not found: ${id}`);
         return res.status(404).json({ message: "Receipt not found" });
       }
-      if (existing.status === "voided" && existing.voidReason === "Checkout abandoned before payment") {
+      if (existing.status === "cancelled") {
         // Double tap / second tab — the first request already did the work.
         return res.json({ message: "Checkout already cancelled", alreadyCancelled: true });
       }
@@ -170,6 +174,8 @@ export const cancelUnpaidReceipt = async (req, res, next) => {
     }
 
     // Emit only after the transaction has committed.
+    // "receipt:voided" is kept as the event name on purpose: the cashier and
+    // dashboard screens already listen for it as a "refresh the lists" signal.
     const io = req.app.get("io");
     io.to(`branch:${receipt.branch}`).emit("receipt:voided", receipt);
     io.to(`branch:${receipt.branch}`).emit("sale:cancelled", { receiptId: receipt._id, orderId: receipt.order });
