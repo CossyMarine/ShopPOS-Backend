@@ -110,7 +110,7 @@ const receiptSchema = new mongoose.Schema(
     // sale from the day it was given; it becomes "paid" once fully settled.
     status: {
       type: String,
-      enum: ["unpaid", "partial", "paid", "voided", "credit"],
+      enum: ["unpaid", "partial", "paid", "voided", "credit", "cancelled"],
       default: "unpaid",
     },
 
@@ -274,6 +274,12 @@ const receiptSchema = new mongoose.Schema(
     // "voided" — unlike updatedAt, later edits never move it. Receipts voided
     // before this field existed have null here; reports fall back to updatedAt.
     voidedAt: {
+      type: Date,
+      default: null,
+    },
+
+        // Checkout abandoned before any payment. Not a void — nothing was ever paid.
+    cancelledAt: {
       type: Date,
       default: null,
     },
