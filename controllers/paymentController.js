@@ -376,14 +376,17 @@ export const confirmManualPayment = async (req, res, next) => {
       return res.status(404).json({ message: "Bill not found" });
     }
 
-    // A bill that went on credit (or was voided) after the customer submitted
-    // this claim must not take a normal payment — credit bills are paid only
-    // through credit settlement.
-    if (receipt.status === "credit" || receipt.status === "voided") {
+    // A bill that went on credit, was voided, or was cancelled after the
+    // customer submitted this claim must not take a normal payment — credit
+    // bills are paid only through credit settlement, and a voided/cancelled
+    // bill is no longer a sale.
+    if (["credit", "voided", "cancelled"].includes(receipt.status)) {
       return res.status(400).json({
         message:
           receipt.status === "credit"
             ? "This bill is on credit. Record the payment as a credit settlement instead."
+            : receipt.status === "cancelled"
+            ? "This bill was cancelled, so the payment can't be applied."
             : "This bill was voided, so the payment can't be applied.",
       });
     }
