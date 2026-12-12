@@ -67,6 +67,11 @@ export const createVoidRequest = async (req, res, next) => {
     if (receipt.status === "voided") {
       return res.status(400).json({ message: "Receipt is already voided" });
     }
+    // A cancelled checkout never had any money on it and its stock is already
+    // back on the shelf, so there is nothing to void.
+    if (receipt.status === "cancelled") {
+      return res.status(400).json({ message: "This checkout was cancelled before payment — there is nothing to void" });
+    }
 
     // amountPaid is money received only (the credit entry is not counted), so
     // > 0 means the customer has already paid something towards this credit.
