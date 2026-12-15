@@ -4,6 +4,7 @@ import {
   getCredits, getCreditSummary, settleCredit,
   getMyCustomers, getMyCredits, settleMine,
   getCreditCustomers, getCreditCustomer, settleCreditCustomer,
+  getCreditHistory, getMyCreditHistory, exportCreditHistory,
 } from "../controllers/creditController.js";
 import { protect, authorize, sameBranch, requireOpenShift } from "../Middlewares/authMiddleware.js";
 import {
@@ -18,12 +19,16 @@ const staff = authorize("admin", "branchManager");
 const posStaff = authorize("cashier", "branchManager", "admin");
 
 // Cashier: only their own credits (must stay above "/:id" routes)
+router.get("/mine/history", protect, posStaff, getMyCreditHistory);
 router.get("/mine/customers", protect, posStaff, getMyCustomers);
 router.get("/mine", protect, posStaff, getMyCredits);
 router.post("/mine/settle", protect, posStaff, requireOpenShift, validateSettleMine, validate, settleMine);
 
-// Manager / admin: customers view (must stay above "/:id/settle",
-// otherwise "/customer/settle" is read as id="customer")
+// Manager / admin: history
+router.get("/history/export", protect, staff, sameBranch, exportCreditHistory);
+router.get("/history", protect, staff, sameBranch, getCreditHistory);
+
+// Manager / admin: customers view (must stay above "/:id/settle")
 router.get("/customers", protect, staff, sameBranch, getCreditCustomers);
 router.get("/customer", protect, staff, sameBranch, getCreditCustomer);
 router.post("/customer/settle", protect, staff, sameBranch, validateSettleCustomer, validate, settleCreditCustomer);
