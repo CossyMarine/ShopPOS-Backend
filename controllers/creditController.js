@@ -1,11 +1,14 @@
 // controllers/creditController.js
 import mongoose from "mongoose";
+import { randomBytes } from "crypto";
 import Receipt from "../models/Receipt.js";
 import Order from "../models/Order.js";
 import Branch from "../models/Branch.js";
 import CreditRecord from "../models/CreditRecord.js";
+import AuditLog from "../models/AuditLog.js";
 import { creditCashback } from "../utils/walletPayments.js";
 import { getKenyanDayBounds } from "../utils/dateHelpers.js";
+import { parseRange, buildCreditEvents, summarizeEvents, eventsToCsv } from "../utils/creditHistory.js";
 import { notFound, badRequest, forbidden } from "../utils/AppError.js";
 import { logStart, logSuccess } from "../utils/requestLogger.js";
 
@@ -47,6 +50,11 @@ const assertBranchAccess = (req, branchId) => {
   if (String(req.user?.branch) !== String(branchId)) throw forbidden("You can only access your own branch");
 };
 
+// One id per payment action. A "Pay all" spread over several bills shares it,
+// so the history can show it as a single payment.
+const newBatchId = () =>
+  `CP-${Date.now().toString(36).toUpperCase()}-${randomBytes(2).toString("hex").toUpperCase()}`;
+
 // ------------------------------------------------------------
 // Shared: apply one or more payment chunks to a credit record + its receipt.
 // chunks = [{ method, amount, reference }]. Returns true if now fully paid.
@@ -56,14 +64,20 @@ const assertBranchAccess = (req, branchId) => {
 // shiftId = the shift that is open right now (the one whose drawer receives
 // the money). It is stamped on each settlement so shift reports count the cash
 // in the shift that collected it, not in the shift that gave the credit.
+//
+// batchId groups payments from one action. Each settlement also stores the
+// bill balance right after it, and an append-only AuditLog entry is written.
 // ------------------------------------------------------------
-const applySettlement = async ({ record, receipt, chunks, user, shiftId, session }) => {
+const applySettlement = async ({ record, receipt, chunks, user, shiftId, batchId, session }) => {
   const paidAt = new Date();
+  const balanceBefore = round2(record.amount - record.amountPaid);
+  let running = balanceBefore;
   let total = 0;
 
   for (const c of chunks) {
     const pay = round2(c.amount);
     total = round2(total + pay);
+    running = round2(running - pay);
 
     receipt.payments.push({
       amount: pay,
@@ -83,6 +97,8 @@ const applySettlement = async ({ record, receipt, chunks, user, shiftId, session
       receivedByName: user?.fullName || null,
       shift: shiftId || null,
       paidAt,
+      batchId: batchId || null,
+      balanceAfter: Math.max(0, running),
     });
   }
 
@@ -106,6 +122,33 @@ const applySettlement = async ({ record, receipt, chunks, user, shiftId, session
   await creditCashback(receipt, total, { session });
   await receipt.save({ session });
   await record.save({ session });
+
+  await AuditLog.create(
+    [{
+      entityType: "CreditRecord",
+      entityId: record._id,
+      action: "payment_received",
+      performedBy: user._id,
+      branch: record.branch,
+      details: {
+        billId: record.billId,
+        customerName: record.customerName,
+        batchId: batchId || null,
+        shift: shiftId || null,
+        payments: chunks.map((c) => ({
+          method: c.method,
+          amount: round2(c.amount),
+          reference: c.reference || null,
+        })),
+        total,
+        balanceBefore,
+        balanceAfter: round2(record.amount - record.amountPaid),
+        fullyPaid,
+      },
+    }],
+    { session }
+  );
+
   return fullyPaid;
 };
 
@@ -188,6 +231,25 @@ export const payOnCredit = async (req, res, next) => {
           amount: receipt.totalDue,
           cashierName: receipt.cashierName || req.user?.fullName || null,
           createdBy: req.user?._id || null,
+        }],
+        { session }
+      );
+
+      await AuditLog.create(
+        [{
+          entityType: "CreditRecord",
+          entityId: record._id,
+          action: "credit_given",
+          performedBy: req.user._id,
+          branch: record.branch,
+          details: {
+            billId: record.billId,
+            customerName: record.customerName,
+            customerPhone: record.customerPhone,
+            amount: record.amount,
+            dueDate: record.dueDate,
+            shift: req.shift?._id || receipt.shift || null,
+          },
         }],
         { session }
       );
@@ -300,6 +362,7 @@ export const settleMine = async (req, res, next) => {
     await session.withTransaction(async () => {
       settled = [];
       clearedCount = 0;
+      const batchId = newBatchId();
 
       const records = await CreditRecord.find(filter).sort({ createdAt: 1 }).session(session);
       if (!records.length) throw notFound("Credit record");
@@ -329,6 +392,7 @@ export const settleMine = async (req, res, next) => {
           chunks,
           user: req.user,
           shiftId: req.shift?._id || null,
+          batchId,
           session,
         });
         if (fullyPaid) clearedCount += 1;
@@ -459,6 +523,8 @@ export const settleCredit = async (req, res, next) => {
 
     session = await mongoose.startSession();
     await session.withTransaction(async () => {
+      const batchId = newBatchId();
+
       record = await CreditRecord.findById(id).session(session);
       if (!record) throw notFound("Credit record");
       assertBranchAccess(req, record.branch);
@@ -481,6 +547,7 @@ export const settleCredit = async (req, res, next) => {
         chunks: [{ method, amount: pay, reference }],
         user: req.user,
         shiftId: req.shift?._id || null,
+        batchId,
         session,
       });
     });
@@ -501,6 +568,7 @@ export const settleCredit = async (req, res, next) => {
     credit: record,
   });
 };
+
 // ============================================================
 // ADMIN: customers who owe, grouped by branch + name
 // @route GET /api/credits/customers?branch=
@@ -598,6 +666,7 @@ export const settleCreditCustomer = async (req, res, next) => {
     await session.withTransaction(async () => {
       settled = [];
       clearedCount = 0;
+      const batchId = newBatchId();
 
       const records = await CreditRecord.find(filter).sort({ createdAt: 1 }).session(session);
       if (!records.length) throw notFound("Credit record");
@@ -624,6 +693,7 @@ export const settleCreditCustomer = async (req, res, next) => {
         const fullyPaid = await applySettlement({
           record, receipt, chunks, user: req.user,
           shiftId: req.shift?._id || null, // null for admin with no open shift (same as settleCredit)
+          batchId,
           session,
         });
         if (fullyPaid) clearedCount += 1;
@@ -651,4 +721,118 @@ export const settleCreditCustomer = async (req, res, next) => {
     billsTouched: settled.length,
     remaining,
   });
+};
+
+// ============================================================
+// CREDIT HISTORY  (events: given / payment / voided)
+// ============================================================
+// scope = extra Mongo conditions that limit which credit records are looked at
+// (the cashier endpoint passes { createdBy: me }).
+const buildHistory = async (req, scope = []) => {
+  const q = req.query;
+  const { start, end } = parseRange(q.from, q.to);
+  const and = [...scope];
+
+  if (q.branch) {
+    if (!mongoose.isValidObjectId(q.branch)) throw badRequest("Invalid branch");
+    and.push({ branch: new mongoose.Types.ObjectId(q.branch) });
+  }
+  if (q.customer && String(q.customer).trim()) and.push(nameExpr(nameKey(q.customer)));
+
+  // Only load records that had some activity inside the range
+  const range = {};
+  if (start) range.$gte = start;
+  if (end) range.$lte = end;
+  and.push({ $or: [{ createdAt: range }, { "settlements.paidAt": range }, { voidedAt: range }] });
+
+  const records = await CreditRecord.find({ $and: and })
+    .populate("branch", "name")
+    .sort({ createdAt: -1 })
+    .limit(5000)
+    .lean();
+
+  const text = String(q.q || "").trim().toLowerCase();
+  const type = ["given", "payment", "voided"].includes(q.type) ? q.type : null;
+  const method = ["cash", "manual_till", "mpesa_till"].includes(q.method) ? q.method : null;
+  const by =
+    q.by === "me" ? String(req.user._id) : mongoose.isValidObjectId(q.by) ? String(q.by) : null;
+
+  const inRange = (e) => {
+    const t = new Date(e.at).getTime();
+    return (!start || t >= start.getTime()) && (!end || t <= end.getTime());
+  };
+  const matches = (e) => {
+    if (!inRange(e)) return false;
+    if (type && e.type !== type) return false;
+    if (method && e.method !== method) return false;
+    if (
+      text &&
+      ![e.customerName, e.customerPhone, e.billId, e.reference, e.byName].some((v) =>
+        String(v || "").toLowerCase().includes(text)
+      )
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const base = buildCreditEvents(records).filter(matches);
+
+  // "Done by" dropdown options come from everything except the by-filter itself
+  const people = [
+    ...new Map(
+      base.filter((e) => e.by).map((e) => [e.by, { id: e.by, name: e.byName || "Unknown" }])
+    ).values(),
+  ];
+
+  const events = (by ? base.filter((e) => e.by === by) : base).sort(
+    (a, b) => new Date(b.at) - new Date(a.at)
+  );
+
+  return { events, people, summary: summarizeEvents(events) };
+};
+
+const sendPage = (req, res, { events, people, summary }) => {
+  const page = Math.max(1, parseInt(req.query.page) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 25));
+  res.json({
+    events: events.slice((page - 1) * limit, page * limit),
+    total: events.length,
+    page,
+    totalPages: Math.max(1, Math.ceil(events.length / limit)),
+    summary,
+    people,
+  });
+};
+
+// @route GET /api/credits/history?from=&to=&q=&type=&method=&by=&customer=&branch=&page=&limit=
+export const getCreditHistory = async (req, res, next) => {
+  try {
+    sendPage(req, res, await buildHistory(req));
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @route GET /api/credits/history/export   (same filters, returns CSV)
+export const exportCreditHistory = async (req, res, next) => {
+  try {
+    const { events } = await buildHistory(req);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="credit-history.csv"');
+    res.send(eventsToCsv(events));
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @route GET /api/credits/mine/history
+// Every event on credits this cashier gave. ?by=me narrows it to only what
+// they personally did.
+export const getMyCreditHistory = async (req, res, next) => {
+  try {
+    sendPage(req, res, await buildHistory(req, [{ createdBy: req.user._id }]));
+  } catch (error) {
+    next(error);
+  }
 };
