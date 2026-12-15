@@ -13,6 +13,12 @@ const settlementSchema = new mongoose.Schema({
   // open shift (those fall back to the bill's own shift, see shiftController).
   shift: { type: mongoose.Schema.Types.ObjectId, ref: "Shift", default: null },
   paidAt: { type: Date, default: Date.now },
+  // Groups the payments from one "Pay all" that was spread across several bills.
+  // Null for old settlements.
+  batchId: { type: String, default: null },
+  // Bill balance right after this payment. Null for old settlements; the
+  // history feed works it out for those.
+  balanceAfter: { type: Number, default: null },
 });
 
 const creditRecordSchema = new mongoose.Schema(
@@ -30,6 +36,9 @@ const creditRecordSchema = new mongoose.Schema(
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     settledAt: { type: Date, default: null },
     voidedAt: { type: Date, default: null },
+    // Who approved the void (set by voidRequestController).
+    voidedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    voidedByName: { type: String, default: null },
     settlements: [settlementSchema],
   },
   { timestamps: true, toJSON: { virtuals: true }, toObject: { virtuals: true } }
@@ -42,5 +51,7 @@ creditRecordSchema.virtual("balance").get(function () {
 creditRecordSchema.index({ branch: 1, status: 1, dueDate: 1 });
 creditRecordSchema.index({ customerName: 1 });
 creditRecordSchema.index({ "settlements.shift": 1 });
+creditRecordSchema.index({ createdBy: 1, createdAt: -1 });   // cashier history
+creditRecordSchema.index({ "settlements.receivedBy": 1 });   // "done by" filter
 
 export default mongoose.model("CreditRecord", creditRecordSchema);
