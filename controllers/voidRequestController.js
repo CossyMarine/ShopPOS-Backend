@@ -8,6 +8,7 @@ import { restockItems } from "../utils/productStock.js";
 import { buildOrderVat } from "../utils/vat.js";
 import { notFound, badRequest } from "../utils/AppError.js";
 import { logStart, logSuccess } from "../utils/requestLogger.js";
+import AuditLog from "../models/AuditLog.js";
 
 const round2 = (n) => Number(Number(n).toFixed(2));
 
@@ -246,12 +247,38 @@ export const approveVoidRequest = async (req, res, next) => {
         // Mark the credit record voided whatever state it is in: still owing
         // OR already fully settled. A voided bill's settlements must stop
         // counting as "credit collected". The settlements stay on the record
-        // as the audit trail.
-        await CreditRecord.updateOne(
+        // as the audit trail. We also record WHO approved the void and write
+        // an AuditLog entry so it shows in the credit history.
+        const voidedCredit = await CreditRecord.findOneAndUpdate(
           { receipt: receipt._id, status: { $ne: "voided" } },
-          { status: "voided", voidedAt: now },
-          { session }
+          {
+            status: "voided",
+            voidedAt: now,
+            voidedBy: reviewedBy,
+            voidedByName: req.user.fullName || null,
+          },
+          { session, new: true }
         );
+
+        if (voidedCredit) {
+          await AuditLog.create(
+            [{
+              entityType: "CreditRecord",
+              entityId: voidedCredit._id,
+              action: "voided",
+              performedBy: reviewedBy,
+              branch: voidedCredit.branch,
+              details: {
+                billId: voidedCredit.billId,
+                customerName: voidedCredit.customerName,
+                amount: voidedCredit.amount,
+                amountPaid: voidedCredit.amountPaid,
+                voidRequestId: voidRequest._id,
+              },
+            }],
+            { session }
+          );
+        }
       }
     });
   } catch (error) {
