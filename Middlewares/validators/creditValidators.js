@@ -1,6 +1,14 @@
+// Middlewares/validators/creditValidators.js
 import { body, param } from "express-validator";
 
 const CREDIT_METHODS = ["cash", "manual_till", "mpesa_till"];
+
+// Till and M-Pesa payments must carry a code so they can be traced later.
+// To make the reference optional again, delete REF_MSG, needsRef and the
+// three .custom(...) checks below.
+const REF_MSG = "A reference (M-Pesa or till code) is required for till and M-Pesa payments";
+const needsRef = (method, reference) =>
+  method !== "cash" && !String(reference || "").trim();
 
 export const validatePayOnCredit = [
   param("id").isMongoId().withMessage("Invalid receipt id"),
@@ -14,6 +22,10 @@ export const validateSettleCredit = [
   body("amount").isFloat({ gt: 0 }).withMessage("amount must be a positive number"),
   body("method").isIn(CREDIT_METHODS).withMessage("Invalid payment method"),
   body("reference").optional({ values: "falsy" }).isString().trim().isLength({ max: 60 }),
+  body("reference").custom((value, { req }) => {
+    if (needsRef(req.body.method, value)) throw new Error(REF_MSG);
+    return true;
+  }),
 ];
 
 export const validateSettleMine = [
@@ -29,6 +41,10 @@ export const validateSettleMine = [
   body("payments.*.method").isIn(CREDIT_METHODS).withMessage("Invalid payment method"),
   body("payments.*.amount").isFloat({ gt: 0 }).withMessage("Each amount must be positive"),
   body("payments.*.reference").optional({ values: "falsy" }).isString().trim().isLength({ max: 60 }),
+  body("payments.*").custom((p) => {
+    if (needsRef(p?.method, p?.reference)) throw new Error(REF_MSG);
+    return true;
+  }),
 ];
 
 export const validateSettleCustomer = [
@@ -39,4 +55,8 @@ export const validateSettleCustomer = [
   body("payments.*.method").isIn(CREDIT_METHODS).withMessage("Invalid payment method"),
   body("payments.*.amount").isFloat({ gt: 0 }).withMessage("Each amount must be positive"),
   body("payments.*.reference").optional({ values: "falsy" }).isString().trim().isLength({ max: 60 }),
+  body("payments.*").custom((p) => {
+    if (needsRef(p?.method, p?.reference)) throw new Error(REF_MSG);
+    return true;
+  }),
 ];
