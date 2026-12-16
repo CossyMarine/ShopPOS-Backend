@@ -11,7 +11,7 @@ const auditLogSchema = new mongoose.Schema(
     entityId:   { type: mongoose.Schema.Types.ObjectId, required: true },
     action:     { type: String, required: true }, // "created" | "approved" | "rejected"
     performedBy:{ type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    branch:     { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true },
+    branch:     { type: mongoose.Schema.Types.ObjectId, ref: "Branch", default: null },
 
     // Free-form snapshot of what happened — quantities, reason, cost impact,
     // whatever the caller wants preserved exactly as it was at that moment.
