@@ -137,7 +137,8 @@ export const createGoodsReceipt = async (req, res, next) => {
         receivedBy: req.user._id, receivedByName: b.receivedByName || req.user.fullName || "", note: b.note || "",
         discPct: Number(b.discPct) || 0, discAmt: Number(b.discAmt) || 0,
         // CHANGED: stores the real rate used and the enforced recoverable flag
-        vat: { on: !!b.vatOn, mode: b.vatMode === "incl" ? "incl" : "excl", notRecoverable: vatNR, rate: vatRate },
+       vat: { on: !!b.vatOn, mode: b.vatMode === "incl" ? "incl" : "excl", notRecoverable: vatNR, rate: vatRate,
+       use: ["taxable", "exempt", "mixed", "blocked"].includes(b.vatUse) ? b.vatUse : "taxable" },
         totals: calc.totals, lines,
       }], { session });
 
