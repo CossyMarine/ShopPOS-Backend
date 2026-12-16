@@ -58,6 +58,7 @@ const userSchema = new mongoose.Schema(
     dashboardPrefs: {
       theme: { type: String, enum: ["classic", "brand", "mono"], default: "classic" }, // green / orange / black&white
       chartStyle: { type: String, enum: ["line", "bar"], default: "line" },
+      taxTheme: { type: String, enum: ["paper", "clay", "neumo", "slate", "sage", "ocean"], default: "paper" },
     },
 
     // Reward/cashback points balance — only meaningful for role: "customer"
