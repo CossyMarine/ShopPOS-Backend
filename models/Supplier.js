@@ -9,7 +9,10 @@ const supplierSchema = new mongoose.Schema(
     phone:         { type: String, trim: true, default: "" },
     email:         { type: String, trim: true, lowercase: true, default: "" },
     address:       { type: String, trim: true, default: "" },
-    kraPin:        { type: String, trim: true, default: "" },
+    kraPin: {
+     type: String, trim: true, uppercase: true, default: "",
+     validate: { validator: (v) => !v || /^[AP]\d{9}[A-Z]$/.test(v), message: "KRA PIN must look like P051842910K" },
+   },
     paymentTerms:  { type: String, default: "Cash on delivery" },
     note:          { type: String, trim: true, default: "" },
     branch:        { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true },
