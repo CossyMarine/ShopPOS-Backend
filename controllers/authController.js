@@ -48,6 +48,7 @@ const publicUser = (user) => ({
   dashboardPrefs: {
     theme: user.dashboardPrefs?.theme || "classic",
     chartStyle: user.dashboardPrefs?.chartStyle || "line",
+    taxTheme: user.dashboardPrefs?.taxTheme || "paper",
   },
 });
 
@@ -826,12 +827,12 @@ export const resetPasswordWithCode = async (req, res, next) => {
   }
 };
 
-// @desc    Save the dashboard theme / chart style for the logged-in user
+// @desc    Save the dashboard theme / chart style / tax theme for the logged-in user
 // @route   PATCH /api/auth/dashboard-prefs
 // @access  Protected — admin, branchManager
 export const updateDashboardPrefs = async (req, res, next) => {
   try {
-    const { theme, chartStyle } = req.body;
+    const { theme, chartStyle, taxTheme } = req.body;
     const $set = {};
     if (theme !== undefined) {
       if (!["classic", "brand", "mono"].includes(theme)) {
@@ -844,6 +845,12 @@ export const updateDashboardPrefs = async (req, res, next) => {
         return res.status(400).json({ message: "Invalid chart style" });
       }
       $set["dashboardPrefs.chartStyle"] = chartStyle;
+    }
+    if (taxTheme !== undefined) {
+      if (!["paper", "clay", "neumo", "slate", "sage", "ocean"].includes(taxTheme)) {
+        return res.status(400).json({ message: "Invalid tax theme" });
+      }
+      $set["dashboardPrefs.taxTheme"] = taxTheme;
     }
     if (!Object.keys($set).length) {
       return res.status(400).json({ message: "Nothing to update" });
