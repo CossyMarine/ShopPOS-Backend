@@ -44,6 +44,7 @@ import goodsReceiptRoutes from "./routes/goodsReceiptRoutes.js";
 import displayRoutes from "./routes/displayRoutes.js";
 import creditRoutes from "./routes/creditRoutes.js";
 import socketRoutes from "./routes/socketRoutes.js";
+import taxRoutes from "./routes/taxRoutes.js";
 
 dotenv.config();
 
@@ -128,6 +129,7 @@ app.use("/api/goods-receipts", goodsReceiptRoutes);
 app.use("/api/display", displayRoutes);
 app.use("/api/credits", creditRoutes);
 app.use("/api/socket", socketRoutes);
+app.use("/api/tax", taxRoutes);
 
 /* =================================================
    404 + ERROR HANDLING
