@@ -17,6 +17,24 @@ const monthOf = (req) => {
   return m;
 };
 const num = (v, d) => (v === undefined || v === "" || Number.isNaN(Number(v)) ? d : Number(v));
+
+// Fill any missing field from the config in force, so a partial body is safe.
+const mergeCfg = (b, prev) => ({
+  vat: {
+    enabled: b.vat?.enabled ?? prev.vat.enabled, rate: num(b.vat?.rate, prev.vat.rate),
+    from: b.vat?.from ?? prev.vat.from, priceMode: b.vat?.priceMode ?? prev.vat.priceMode,
+  },
+  tot: {
+    enabled: b.tot?.enabled ?? prev.tot.enabled, rate: num(b.tot?.rate, prev.tot.rate),
+    from: b.tot?.from ?? prev.tot.from, base: b.tot?.base ?? prev.tot.base,
+  },
+  kraPin: String(b.kraPin ?? prev.kraPin ?? "").trim().toUpperCase(),
+  cuSerial: String(b.cuSerial ?? prev.cuSerial ?? "").trim(),
+  vatThreshold: num(b.vatThreshold, prev.vatThreshold),
+  totFloor: num(b.totFloor, prev.totFloor),
+  totCeiling: num(b.totCeiling, prev.totCeiling),
+  rounding: b.rounding ?? prev.rounding,
+});
 const form = (c) => ({
   vat: { enabled: c.vat.enabled, rate: c.vat.rate, from: c.vat.from, priceMode: c.vat.priceMode },
   tot: { enabled: c.tot.enabled, rate: c.tot.rate, from: c.tot.from, base: c.tot.base },
@@ -51,25 +69,8 @@ export const getConfig = async (req, res, next) => {
 // Earlier sales keep the rules that were in force when they were made.
 export const updateConfig = async (req, res, next) => {
   try {
-    const b = req.body || {}, today = T.todayKE();
-    const versions = await T.loadVersions();
-    const prev = T.cfgAt(versions, today);
-    const cfg = {
-      vat: {
-        enabled: b.vat?.enabled ?? prev.vat.enabled, rate: num(b.vat?.rate, prev.vat.rate),
-        from: b.vat?.from ?? prev.vat.from, priceMode: b.vat?.priceMode ?? prev.vat.priceMode,
-      },
-      tot: {
-        enabled: b.tot?.enabled ?? prev.tot.enabled, rate: num(b.tot?.rate, prev.tot.rate),
-        from: b.tot?.from ?? prev.tot.from, base: b.tot?.base ?? prev.tot.base,
-      },
-      kraPin: String(b.kraPin ?? prev.kraPin).trim().toUpperCase(),
-      cuSerial: String(b.cuSerial ?? prev.cuSerial).trim(),
-      vatThreshold: num(b.vatThreshold, prev.vatThreshold),
-      totFloor: num(b.totFloor, prev.totFloor),
-      totCeiling: num(b.totCeiling, prev.totCeiling),
-      rounding: b.rounding ?? prev.rounding,
-    };
+    const today = T.todayKE(), versions = await T.loadVersions(), prev = T.cfgAt(versions, today);
+    const cfg = mergeCfg(req.body || {}, prev);
     const err = check(cfg, today);
     if (err) throw badRequest(err);
 
@@ -95,13 +96,19 @@ export const updateConfig = async (req, res, next) => {
 
 export const getSummary = async (req, res, next) => {
   try {
+    res.json(await T.buildSummary(await T.loadVersions(), branchOf(req)));
+  } catch (e) { next(e); }
+};
+
+// What-if: the unsaved draft applied to every sale in the last 13 months. Nothing is saved.
+export const previewSummary = async (req, res, next) => {
+  try {
     const branch = branchOf(req), today = T.todayKE(), versions = await T.loadVersions();
-    const from = T.monthStart(today, 12); // 13 months, enough for the rolling 12
-    const days = await T.daysBetween(versions, branch, from, today);
-    const shares = T.monthShares(days);
-    const input = await T.inputVatByMonth(versions, branch, from, today, shares);
-    const config = T.cfgAt(versions, today), rolling = T.rollingTotals(days, today);
-    res.json({ config, rolling, alerts: T.thresholdAlerts(rolling, config), months: T.groupMonths(days, input, shares) });
+    const cfg = mergeCfg(req.body || {}, T.cfgAt(versions, today));
+    cfg.kraPin = ""; // a half-typed PIN should not block the preview
+    const err = check(cfg, today);
+    if (err) throw badRequest(err);
+    res.json(await T.buildSummary([{ ...cfg, effectiveFrom: "2000-01-01" }], branch, true));
   } catch (e) { next(e); }
 };
 
@@ -112,40 +119,76 @@ export const getMonth = async (req, res, next) => {
     const days = await T.daysBetween(versions, branch, from, to);
     const shares = T.monthShares(days);
     const input = await T.inputVatByMonth(versions, branch, from, to, shares);
-    res.json({ month, days, summary: T.groupMonths(days, input, shares)[0] || null });
+    const receipts = await T.receiptsBetween(versions, branch, from, to);
+    res.json({
+      month, days, receipts, summary: T.groupMonths(days, input, shares)[0] || null,
+      config: T.cfgAt(versions, to < T.todayKE() ? to : T.todayKE()),
+    });
   } catch (e) { next(e); }
 };
 
-export const getDay = async (req, res, next) => {
+export const getReceipt = async (req, res, next) => {
   try {
-    const branch = branchOf(req), date = String(req.query.date || "");
-    if (!T.DATE_RE.test(date)) throw badRequest("date must be YYYY-MM-DD");
-    const versions = await T.loadVersions();
-    res.json({ date, receipts: await T.receiptsBetween(versions, branch, date, date, 1000) });
+    if (!mongoose.isValidObjectId(req.params.id)) throw badRequest("Invalid receipt id");
+    const r = await T.receiptDetail(await T.loadVersions(), req.params.id);
+    if (!r) return res.status(404).json({ message: "Receipt not found" });
+    res.json(r);
   } catch (e) { next(e); }
 };
 
+// CSV cells that start with = + - @ can run as formulas in Excel; prefix them.
+const safe = (v) => (/^[=+\-@]/.test(String(v ?? "")) ? `'${v}` : v);
 const csv = (head, rows) =>
-  "\uFEFF" + [head, ...rows].map((r) => r.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  "\uFEFF" + [head, ...rows].map((r) => r.map((v) => `"${String(safe(v) ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n");
 
-// level=day (default) or level=receipt. This is a reconciliation export to check
-// against the KRA portal. The portal stays the official record.
+// level = day | receipt | etims. "etims" is a reconciliation export to check against the KRA portal,
+// which stays the official record.
 export const exportMonth = async (req, res, next) => {
   try {
     const branch = branchOf(req), month = monthOf(req), versions = await T.loadVersions();
-    const from = `${month}-01`, to = T.monthEnd(month);
+    const from = `${month}-01`, to = T.monthEnd(month), level = ["receipt", "etims"].includes(req.query.level) ? req.query.level : "day";
     let body;
-    if (req.query.level === "receipt") {
-      const list = await T.receiptsBetween(versions, branch, from, to);
-      body = csv(["Date", "Time", "Bill", "Payment", "Status", "Cashier", "Net", "VAT", "TOT", "Total"],
-        list.map((r) => [r.date, r.time, r.billId, r.method, r.status, r.cashier, r.net, r.vat, r.tot, r.paid]));
-    } else {
+    if (level === "day") {
       const days = await T.daysBetween(versions, branch, from, to);
-      body = csv(["Date", "Receipts", "Standard-rated", "Zero-rated", "Exempt", "Net sales", "Output VAT", "TOT", "Total collected"],
-        days.map((d) => [d.date, d.receipts, d.std, d.zero, d.exempt, d.net, d.vat, d.tot, d.gross]));
+      body = csv(["Date", "Receipts", "Gross sales", "Standard-rated", "Zero-rated", "Exempt", "Net sales", "Output VAT", "TOT", "Total collected"],
+        days.map((d) => [d.date, d.receipts, d.sub, d.std, d.zero, d.exempt, d.net, d.vat, d.tot, d.gross]));
+    } else {
+      const list = await T.receiptsBetween(versions, branch, from, to);
+      body = level === "receipt"
+        ? csv(["Invoice", "Date", "Time", "Cashier", "Payment", "Customer", "Credit status", "Net", "VAT", "Total"],
+            list.map((r) => [r.no, r.date, r.time, r.cashier, r.method, r.cust, r.method === "Credit" ? (r.settled ? "Paid" : "Unpaid") : "", r.net, r.vat, r.total]))
+        : csv(["KRA PIN", "CU serial", "Invoice", "CU invoice no", "SCU signature", "Date", "Time", "Net", "VAT", "Total", "eTIMS status"],
+            list.map((r) => { const c = T.cfgAt(versions, r.date); return [c.kraPin, r.cuSerial || c.cuSerial, r.no, r.cu, r.sig, r.date, r.time, r.net, r.vat, r.total, r.sync]; }));
     }
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="tax-${req.query.level === "receipt" ? "receipts" : "days"}-${month}.csv"`);
+    res.setHeader("Content-Disposition", `attachment; filename="tax-${level}-${month}.csv"`);
     res.send(body);
+  } catch (e) { next(e); }
+};
+
+/* ---------- audit log ---------- */
+const diffText = (a = {}, b = {}) => {
+  const out = [], N = { vat: "VAT", tot: "TOT" };
+  for (const k of ["vat", "tot"]) {
+    if (a[k]?.enabled !== b[k]?.enabled) out.push(`${N[k]}: ${a[k]?.enabled ? "On" : "Off"} → ${b[k]?.enabled ? "On" : "Off"}`);
+    if (a[k]?.rate !== b[k]?.rate) out.push(`${N[k]} rate: ${a[k]?.rate}% → ${b[k]?.rate}%`);
+    if (a[k]?.from !== b[k]?.from) out.push(`${N[k]} effective: ${a[k]?.from} → ${b[k]?.from}`);
+  }
+  if (a.vat?.priceMode !== b.vat?.priceMode) out.push(`Product prices: ${a.vat?.priceMode} → ${b.vat?.priceMode}`);
+  if (a.tot?.base !== b.tot?.base) out.push(`TOT base: ${a.tot?.base} → ${b.tot?.base}`);
+  for (const f of ["kraPin", "cuSerial", "rounding", "vatThreshold", "totFloor", "totCeiling"]) {
+    if (a[f] !== b[f]) out.push(`${f}: ${a[f] || "—"} → ${b[f] || "—"}`);
+  }
+  return out.join("; ") || "Saved with no changes";
+};
+const regimeOf = (c) => (c?.vat?.enabled ? "VAT only" : c?.tot?.enabled ? "TOT only" : "Not registered");
+
+export const getAudit = async (req, res, next) => {
+  try {
+    const list = await AuditLog.find({ entityType: "TaxConfig" }).sort({ createdAt: -1 }).limit(50).populate("performedBy", "name").lean();
+    res.json(list.map((l) => ({
+      id: l._id, when: T.keDate(l.createdAt), by: l.performedBy?.name || "—",
+      reg: regimeOf(l.details?.after), note: diffText(l.details?.before, l.details?.after),
+    })));
   } catch (e) { next(e); }
 };
