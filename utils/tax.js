@@ -31,6 +31,13 @@ export const monthEnd = (key) => {
   return `${key}-${pad(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
 };
 
+// eTIMS is "tracked" from the go-live date, once a provider is set.
+export const goLiveDate = () => {
+  const d = process.env.ETIMS_GO_LIVE;
+  return /^\d{4}-\d{2}-\d{2}$/.test(d || "") && (process.env.ETIMS_PROVIDER || "none") !== "none" ? d : null;
+};
+const tracked = (date) => { const g = goLiveDate(); return !!g && date >= g; };
+
 /* ---------- versioned config ---------- */
 export async function loadVersions() {
   let list = await TaxConfigVersion.find().sort({ effectiveFrom: 1 }).lean();
@@ -50,28 +57,47 @@ export const cfgAt = (versions, date) => {
   return c;
 };
 
-/* ---------- one line's tax ---------- */
-// ve/vr/pm = the receipt's own VAT snapshot. Without a snapshot, VAT is derived as
-// inclusive at the rate in force that day, only on/after the VAT start date.
-export function lineTax({ cls, ve, vr, pm, sum }, cfg, date) {
-  if (cls !== "standard") return { net: sum, vat: 0, paid: sum };
+/* ---------- one line's tax ----------
+   ve/vr/pm = the receipt's own VAT snapshot. Without a snapshot, VAT is derived as inclusive at the
+   rate in force that day, only on/after the VAT start date. Where no VAT is official, vatT is the
+   "tracked" (shadow) VAT: what it would have been had VAT been switched on.
+   whatIf = ignore snapshots and apply cfg to the stored amount (used by the unsaved-changes preview). */
+export function lineTax({ cls, ve, vr, pm, sum }, cfg, date, whatIf = false) {
+  if (cls !== "standard") return { net: sum, vat: 0, vatT: 0, paid: sum };
+  const on = cfg.vat.enabled && cfg.vat.from <= date;
+  const r = cfg.vat.rate;
+  if (whatIf) {
+    const inc = cfg.vat.priceMode === "inclusive";
+    const raw = inc ? (sum * r) / (100 + r) : (sum * r) / 100;
+    const vat = on ? raw : 0;
+    return { net: inc ? sum - vat : sum, vat, vatT: on ? 0 : raw, paid: inc ? sum : sum + vat };
+  }
   let rate, incl;
   if (ve) { rate = vr; incl = pm === "inclusive"; }
-  else if (cfg.vat.enabled && cfg.vat.from <= date) { rate = cfg.vat.rate; incl = true; }
-  else return { net: sum, vat: 0, paid: sum };
+  else if (on) { rate = r; incl = true; }
+  else return { net: sum, vat: 0, vatT: (sum * r) / (100 + r), paid: sum };
   const net = incl ? sum / (1 + rate / 100) : sum;
   const vat = incl ? sum - net : (sum * rate) / 100;
-  return { net, vat, paid: net + vat };
+  return { net, vat, vatT: 0, paid: net + vat };
 }
-const totFor = (cfg, date, net, paid) =>
-  cfg.tot.enabled && cfg.tot.from <= date
-    ? rnd(((cfg.tot.base === "incl" ? paid : net) * cfg.tot.rate) / 100, cfg.rounding)
-    : 0;
+// Official TOT when it is on for that date, otherwise the tracked (shadow) amount
+const totFor = (cfg, date, net, paid) => {
+  const raw = rnd(((cfg.tot.base === "incl" ? paid : net) * cfg.tot.rate) / 100, cfg.rounding);
+  return cfg.tot.enabled && cfg.tot.from <= date ? { tot: raw, totT: 0 } : { tot: 0, totT: raw };
+};
+
+const PAYK = ["cash", "mpesa", "card", "credit", "other"];
+const PAYLABEL = { cash: "Cash", mpesa: "M-Pesa", card: "Card", credit: "Credit", other: "Other" };
+const payBucket = (pm, st) => {
+  if (st === "credit") return "credit";
+  const m = String(pm || "");
+  return /^cash/.test(m) ? "cash" : /mpesa|till|paybill|pochi/.test(m) ? "mpesa" : /card/.test(m) ? "card" : "other";
+};
 
 /* ---------- daily figures ---------- */
 const branchMatch = (b) => (b ? { branch: oid(b) } : {});
 
-export async function daysBetween(versions, branch, from, to) {
+export async function daysBetween(versions, branch, from, to, { whatIf = false } = {}) {
   const match = { status: { $in: SOLD }, paidAt: { $gte: startOf(from), $lte: endOf(to) }, ...branchMatch(branch) };
   const day = { $dateToString: { format: "%Y-%m-%d", date: "$paidAt", timezone: TZ } };
   const [rows, counts] = await Promise.all([
@@ -91,52 +117,92 @@ export async function daysBetween(versions, branch, from, to) {
         },
       },
     ]),
-    Receipt.aggregate([{ $match: match }, { $group: { _id: day, n: { $sum: 1 } } }]),
+    Receipt.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: { d: day, pm: "$paymentMethod", st: "$status", es: { $ifNull: ["$etims.status", "none"] } },
+          n: { $sum: 1 },
+          total: { $sum: "$totalDue" },
+          owed: { $sum: { $cond: [{ $eq: ["$status", "credit"] }, { $subtract: ["$totalDue", { $ifNull: ["$amountPaid", 0] }] }, 0] } },
+        },
+      },
+    ]),
   ]);
 
-  const blank = (date) => ({ date, receipts: 0, gross: 0, net: 0, vat: 0, std: 0, zero: 0, exempt: 0, tot: 0 });
+  const blank = (date) => ({
+    date, receipts: 0, sub: 0, gross: 0, net: 0, vat: 0, vatT: 0, std: 0, zero: 0, exempt: 0,
+    pay: Object.fromEntries(PAYK.map((k) => [k, 0])), owed: 0, synced: 0, pend: 0,
+  });
   const days = {};
   for (const r of rows) {
     const date = r._id.d;
-    const t = lineTax({ ...r._id, sum: r.sum }, cfgAt(versions, date), date);
+    const t = lineTax({ ...r._id, sum: r.sum }, cfgAt(versions, date), date, whatIf);
     const o = (days[date] ||= blank(date));
-    o.net += t.net; o.vat += t.vat; o.gross += t.paid;
+    o.sub += r.sum; o.net += t.net; o.vat += t.vat; o.vatT += t.vatT; o.gross += t.paid;
     o[r._id.cls === "standard" ? "std" : r._id.cls === "zero" ? "zero" : "exempt"] += t.net;
   }
-  for (const c of counts) (days[c._id] ||= blank(c._id)).receipts = c.n;
+  for (const c of counts) {
+    const o = (days[c._id.d] ||= blank(c._id.d));
+    o.receipts += c.n;
+    o.pay[payBucket(c._id.pm, c._id.st)] += c.total;
+    o.owed += c.owed;
+    if (c._id.es === "sent") o.synced += c.n;
+    else if (tracked(c._id.d)) o.pend += c.n; // not sent yet (or failed) after go-live
+  }
 
   return Object.values(days)
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((o) => {
-      const cfg = cfgAt(versions, o.date);
+      const cfg = cfgAt(versions, o.date), R = cfg.rounding, t = totFor(cfg, o.date, o.net, o.gross);
       return {
-        date: o.date, receipts: o.receipts,
-        gross: r2(o.gross), net: r2(o.net), vat: rnd(o.vat, cfg.rounding),
+        date: o.date, receipts: o.receipts, sub: r2(o.sub), gross: r2(o.gross), net: r2(o.net),
+        vat: rnd(o.vat, R), vatT: rnd(o.vatT, R), tot: t.tot, totT: t.totT,
         std: r2(o.std), zero: r2(o.zero), exempt: r2(o.exempt),
-        tot: totFor(cfg, o.date, o.net, o.gross),
+        pay: Object.fromEntries(PAYK.map((k) => [k, r2(o.pay[k])])), owed: r2(o.owed),
+        tracked: tracked(o.date), synced: o.synced, pend: o.pend,
       };
     });
 }
 
-/* ---------- receipts of a day or month (drill-down + reconciliation export) ---------- */
+/* ---------- receipts (month list, one-receipt detail, exports) ---------- */
+const RSEL = "billId paidAt status paymentMethod cashierName creditCustomerName items.productName items.quantity items.lineTotal items.vatClass vatEnabled vatRate priceMode etims.status etims.invoiceNo etims.signature etims.cuSerial";
+
+function receiptRow(r, versions, full = false) {
+  const date = keDate(r.paidAt), cfg = cfgAt(versions, date);
+  let net = 0, vat = 0, paid = 0, sub = 0;
+  const lines = (r.items || []).map((it) => {
+    const cls = it.vatClass || "standard";
+    const t = lineTax({ cls, ve: r.vatEnabled, vr: r.vatRate, pm: r.priceMode, sum: it.lineTotal }, cfg, date);
+    net += t.net; vat += t.vat; paid += t.paid; sub += it.lineTotal;
+    return { n: it.productName, q: it.quantity, cls: cls === "standard" ? "S" : cls === "zero" ? "Z" : "E", t: r2(it.lineTotal) };
+  });
+  const tr = tracked(date), es = r.etims?.status, tx = totFor(cfg, date, net, paid);
+  const row = {
+    id: r._id, no: r.billId, date, time: r.paidAt.toLocaleTimeString("en-GB", { timeZone: TZ }),
+    method: PAYLABEL[payBucket(r.paymentMethod, r.status)], cashier: r.cashierName || "",
+    cust: r.creditCustomerName || "", settled: r.status !== "credit",
+    sub: r2(sub), net: r2(net), vat: rnd(vat, cfg.rounding), tot: tx.tot, total: r2(paid),
+    count: lines.length, preview: lines.slice(0, 2).map((l) => ({ n: l.n, q: l.q })),
+    sync: es === "sent" ? "Synced" : tr ? "Pending" : "—",
+    cu: r.etims?.invoiceNo || "", sig: r.etims?.signature || "", cuSerial: r.etims?.cuSerial || "",
+  };
+  if (full) {
+    row.lines = lines;
+    row.vatRate = r.vatEnabled ? r.vatRate : cfg.vat.rate;
+    row.kraPin = cfg.kraPin; row.cfgCuSerial = cfg.cuSerial;
+  }
+  return row;
+}
+
 export async function receiptsBetween(versions, branch, from, to, limit = 20000) {
   const list = await Receipt.find({ status: { $in: SOLD }, paidAt: { $gte: startOf(from), $lte: endOf(to) }, ...branchMatch(branch) })
-    .select("billId paidAt status paymentMethod cashierName items.lineTotal items.vatClass vatEnabled vatRate priceMode")
-    .sort({ paidAt: 1 }).limit(limit).lean();
-  return list.map((r) => {
-    const date = keDate(r.paidAt), cfg = cfgAt(versions, date);
-    let net = 0, vat = 0, paid = 0;
-    for (const it of r.items || []) {
-      const t = lineTax({ cls: it.vatClass || "standard", ve: r.vatEnabled, vr: r.vatRate, pm: r.priceMode, sum: it.lineTotal }, cfg, date);
-      net += t.net; vat += t.vat; paid += t.paid;
-    }
-    return {
-      id: r._id, billId: r.billId, date,
-      time: r.paidAt.toLocaleTimeString("en-GB", { timeZone: TZ }),
-      method: r.paymentMethod || "", status: r.status, cashier: r.cashierName || "",
-      net: r2(net), vat: rnd(vat, cfg.rounding), paid: r2(paid), tot: totFor(cfg, date, net, paid),
-    };
-  });
+    .select(RSEL).sort({ paidAt: 1 }).limit(limit).lean();
+  return list.map((r) => receiptRow(r, versions));
+}
+export async function receiptDetail(versions, id) {
+  const r = await Receipt.findById(id).select(RSEL + " paidAt").lean();
+  return r && r.paidAt ? receiptRow(r, versions, true) : null;
 }
 
 /* ---------- input VAT, judged per delivery from what was saved at receiving ---------- */
@@ -173,52 +239,64 @@ export async function inputVatByMonth(versions, branch, from, to, shares) {
 }
 
 /* ---------- months, rolling 12 months, alerts ---------- */
-const SUM = ["receipts", "gross", "net", "vat", "std", "zero", "exempt", "tot"];
+const SUM = ["receipts", "sub", "gross", "net", "vat", "vatT", "std", "zero", "exempt", "tot", "totT", "owed", "synced", "pend"];
 export function groupMonths(days, input, shares) {
   const m = {};
   for (const d of days) {
-    const o = (m[d.date.slice(0, 7)] ||= Object.fromEntries([["month", d.date.slice(0, 7)], ...SUM.map((f) => [f, 0])]));
+    const k = d.date.slice(0, 7);
+    const o = (m[k] ||= { month: k, tracked: false, pay: Object.fromEntries(PAYK.map((p) => [p, 0])), ...Object.fromEntries(SUM.map((f) => [f, 0])) });
     SUM.forEach((f) => (o[f] += d[f]));
+    PAYK.forEach((p) => (o.pay[p] += d.pay[p]));
+    o.tracked = o.tracked || d.tracked;
   }
   const empty = { total: 0, allowable: 0, blocked: 0, issues: {} };
   return Object.values(m)
     .sort((a, b) => b.month.localeCompare(a.month))
     .map((o) => {
-      const i = input[o.month] || empty;
-      const r = Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === "month" || k === "receipts" ? v : r2(v)]));
+      const i = input[o.month] || empty, r = { ...o };
+      SUM.forEach((f) => (r[f] = r2(o[f])));
+      PAYK.forEach((p) => (r.pay[p] = r2(o.pay[p])));
       return { ...r, share: shares[o.month] ?? 1, input: i, payable: r2(o.vat - i.allowable) };
     });
 }
 
+// True rolling 12 months by sale date: (end - 1 year, end]. Also a run-rate projection from the last 90 days.
 export function rollingTotals(days, end) {
   const e = new Date(`${end}T00:00:00Z`);
   e.setUTCFullYear(e.getUTCFullYear() - 1); e.setUTCDate(e.getUTCDate() + 1);
   const from = iso(e), from90 = addDays(end, -89);
-  const R = { from, to: end, taxable: 0, total: 0, taxable90: 0 };
+  const R = { vnS: 0, vnZ: 0, vnE: 0, gross: 0, vt90: 0 };
   for (const d of days) {
     if (d.date < from || d.date > end) continue;
-    const t = d.std + d.zero;
-    R.taxable += t; R.total += t + d.exempt;
-    if (d.date >= from90) R.taxable90 += t;
+    R.vnS += d.std; R.vnZ += d.zero; R.vnE += d.exempt; R.gross += d.sub;
+    if (d.date >= from90) R.vt90 += d.std + d.zero;
   }
-  return { from, to: end, taxable: r2(R.taxable), total: r2(R.total), projected: Math.round((R.taxable90 * 365) / 90) };
+  return {
+    from, to: end, vnS: r2(R.vnS), vnZ: r2(R.vnZ), vnE: r2(R.vnE), vt: r2(R.vnS + R.vnZ),
+    gross: r2(R.gross), proj: Math.round((R.vt90 * 365) / 90),
+  };
 }
 
 export function thresholdAlerts(R, cfg) {
   const k = (n) => `KES ${Math.round(n).toLocaleString("en-KE")}`, out = [];
+  const pct = R.vt / (cfg.vatThreshold || 1), pp = R.proj / (cfg.vatThreshold || 1);
   if (!cfg.vat.enabled) {
-    if (R.taxable >= cfg.vatThreshold)
-      out.push({ level: "danger", text: `Taxable sales for the last 12 months are ${k(R.taxable)}, above the ${k(cfg.vatThreshold)} VAT registration threshold. You are likely required to register for VAT.` });
-    else if (R.taxable >= 0.8 * cfg.vatThreshold || R.projected >= cfg.vatThreshold)
-      out.push({ level: "warn", text: `Taxable sales are ${k(R.taxable)} over 12 months (${k(R.projected)} projected from the last 90 days). The VAT threshold is ${k(cfg.vatThreshold)}.` });
+    if (pct >= 1) out.push({ level: "bad", title: "VAT registration required", text: `Taxable supplies (standard + zero-rated) over the last 12 months are ${k(R.vt)}, at or above ${k(cfg.vatThreshold)}. Register with KRA and enable VAT.` });
+    else if (pp >= 1) out.push({ level: "warn", title: "VAT threshold expected to be crossed", text: `The last 90 days project ${k(R.proj)} of taxable supplies over 12 months. Registration is also required when you expect to reach ${k(cfg.vatThreshold)}.` });
+    else if (pct >= 0.8) out.push({ level: "warn", title: "Approaching VAT threshold", text: `${Math.round(pct * 100)}% of ${k(cfg.vatThreshold)} (taxable supplies ${k(R.vt)}).` });
   }
   if (cfg.tot.enabled) {
-    if (R.total > cfg.totCeiling)
-      out.push({ level: "danger", text: `Turnover for the last 12 months is ${k(R.total)}, above the ${k(cfg.totCeiling)} TOT ceiling. TOT may no longer apply to you.` });
-    else if (R.total >= 0.8 * cfg.totCeiling)
-      out.push({ level: "warn", text: `Turnover is ${k(R.total)}, close to the ${k(cfg.totCeiling)} TOT ceiling.` });
-    else if (R.total < cfg.totFloor)
-      out.push({ level: "info", text: `Turnover is ${k(R.total)}, below the ${k(cfg.totFloor)} TOT lower limit. Check whether TOT applies.` });
+    if (R.gross >= cfg.totCeiling) out.push({ level: "bad", title: "TOT ceiling exceeded", text: `Rolling 12-month sales ${k(R.gross)} reach ${k(cfg.totCeiling)}. TOT may no longer apply to you.` });
+    else if (R.gross < cfg.totFloor) out.push({ level: "warn", title: "Below the TOT band", text: `Rolling 12-month sales ${k(R.gross)} are under ${k(cfg.totFloor)}. Confirm TOT eligibility.` });
   }
   return out;
-  }
+}
+
+export async function buildSummary(versions, branch, whatIf = false) {
+  const today = todayKE(), from = monthStart(today, 12); // 13 months, enough for the rolling 12
+  const days = await daysBetween(versions, branch, from, today, { whatIf });
+  const shares = monthShares(days);
+  const input = await inputVatByMonth(versions, branch, from, today, shares);
+  const config = cfgAt(versions, today), rolling = rollingTotals(days, today);
+  return { config, rolling, alerts: thresholdAlerts(rolling, config), months: groupMonths(days, input, shares) };
+}
