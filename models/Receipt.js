@@ -102,9 +102,9 @@ const receiptSchema = new mongoose.Schema(
       default: null,
     },
 
-        // Name the cashier typed when the bill was put on credit (walk-in, not a user account)
-       creditCustomerName: { type: String, default: null, trim: true },
-       creditCustomerPhone: { type: String, default: null, trim: true },
+    // Name the cashier typed when the bill was put on credit (walk-in, not a user account)
+    creditCustomerName: { type: String, default: null, trim: true },
+    creditCustomerPhone: { type: String, default: null, trim: true },
 
     // "credit" = given on credit and still being paid off. It counts as a
     // sale from the day it was given; it becomes "paid" once fully settled.
@@ -278,7 +278,7 @@ const receiptSchema = new mongoose.Schema(
       default: null,
     },
 
-        // Checkout abandoned before any payment. Not a void — nothing was ever paid.
+    // Checkout abandoned before any payment. Not a void — nothing was ever paid.
     cancelledAt: {
       type: Date,
       default: null,
@@ -301,6 +301,30 @@ const receiptSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+
+    // ---- KRA eTIMS submission tracking ----
+    etims: {
+      status: { type: String, enum: ["pending", "sent", "failed", "rejected"], default: undefined },
+      invoiceNo: { type: String, default: null },   // CU invoice number
+      cuSerial: { type: String, default: null },
+      signature: { type: String, default: null },
+      qrUrl: { type: String, default: null },
+      providerRef: { type: String, default: null },
+      sentAt: { type: Date, default: null },
+      sentTotal: { type: Number, default: null },   // total at submission, to spot later edits
+      attempts: { type: Number, default: 0 },
+      nextAttemptAt: { type: Date, default: null },
+      lockedUntil: { type: Date, default: null },
+      lastError: { type: String, default: null },
+      creditNote: {
+        status: { type: String, enum: ["pending", "sent", "failed", "rejected"], default: undefined },
+        invoiceNo: { type: String, default: null },
+        sentAt: { type: Date, default: null },
+        attempts: { type: Number, default: 0 },
+        nextAttemptAt: { type: Date, default: null },
+        lastError: { type: String, default: null },
+      },
+    },
   },
   {
     timestamps: true,
@@ -309,6 +333,7 @@ const receiptSchema = new mongoose.Schema(
 
 receiptSchema.index({ status: 1, paidAt: 1, branch: 1 });
 receiptSchema.index({ branch: 1, createdAt: -1 });
+receiptSchema.index({ "etims.status": 1, paidAt: 1 });
 
 export default mongoose.model("Receipt", receiptSchema);
 export { orderItemSchema };
