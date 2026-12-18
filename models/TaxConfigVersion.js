@@ -13,6 +13,7 @@ const taxConfigVersionSchema = new mongoose.Schema(
     effectiveFrom: { type: String, required: true, unique: true }, // one version per day
     vat: regime(16, { priceMode: { type: String, enum: ["exclusive", "inclusive"], default: "exclusive" } }),
     tot: regime(1.5, { base: { type: String, enum: ["excl", "incl"], default: "excl" } }),
+    inc: regime(30), // Income Tax: enabled false, rate 30
     kraPin: { type: String, default: "" },
     cuSerial: { type: String, default: "" },
     vatThreshold: { type: Number, default: 5_000_000 },
