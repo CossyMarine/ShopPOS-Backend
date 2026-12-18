@@ -28,6 +28,11 @@ const mergeCfg = (b, prev) => ({
     enabled: b.tot?.enabled ?? prev.tot.enabled, rate: num(b.tot?.rate, prev.tot.rate),
     from: b.tot?.from ?? prev.tot.from, base: b.tot?.base ?? prev.tot.base,
   },
+  inc: {
+    enabled: b.inc?.enabled ?? prev.inc?.enabled ?? false,
+    rate: num(b.inc?.rate, prev.inc?.rate ?? 30),
+    from: b.inc?.from ?? prev.inc?.from ?? "2000-01-01",
+  },
   kraPin: String(b.kraPin ?? prev.kraPin ?? "").trim().toUpperCase(),
   cuSerial: String(b.cuSerial ?? prev.cuSerial ?? "").trim(),
   vatThreshold: num(b.vatThreshold, prev.vatThreshold),
@@ -38,13 +43,13 @@ const mergeCfg = (b, prev) => ({
 const form = (c) => ({
   vat: { enabled: c.vat.enabled, rate: c.vat.rate, from: c.vat.from, priceMode: c.vat.priceMode },
   tot: { enabled: c.tot.enabled, rate: c.tot.rate, from: c.tot.from, base: c.tot.base },
+  inc: { enabled: c.inc?.enabled, rate: c.inc?.rate, from: c.inc?.from },
   kraPin: c.kraPin, cuSerial: c.cuSerial, vatThreshold: c.vatThreshold,
   totFloor: c.totFloor, totCeiling: c.totCeiling, rounding: c.rounding,
 });
 
 function check(c, today) {
-  if (c.vat.enabled && c.tot.enabled) return "VAT and TOT cannot both be on. A business is on one or the other. Confirm with your accountant.";
-  for (const k of ["vat", "tot"]) {
+  for (const k of ["vat", "tot", "inc"]) {
     if (!(c[k].rate >= 0 && c[k].rate <= 100)) return `${k.toUpperCase()} rate must be between 0 and 100`;
     if (!T.DATE_RE.test(c[k].from)) return `${k.toUpperCase()} start date is invalid`;
   }
@@ -119,9 +124,10 @@ export const getMonth = async (req, res, next) => {
     const days = await T.daysBetween(versions, branch, from, to);
     const shares = T.monthShares(days);
     const input = await T.inputVatByMonth(versions, branch, from, to, shares);
+    const exp = await T.expensesByMonth(branch, from, to);
     const receipts = await T.receiptsBetween(versions, branch, from, to);
     res.json({
-      month, days, receipts, summary: T.groupMonths(days, input, shares)[0] || null,
+      month, days, receipts, summary: T.groupMonths(days, input, shares, exp, versions)[0] || null,
       config: T.cfgAt(versions, to < T.todayKE() ? to : T.todayKE()),
     });
   } catch (e) { next(e); }
@@ -168,8 +174,8 @@ export const exportMonth = async (req, res, next) => {
 
 /* ---------- audit log ---------- */
 const diffText = (a = {}, b = {}) => {
-  const out = [], N = { vat: "VAT", tot: "TOT" };
-  for (const k of ["vat", "tot"]) {
+  const out = [], N = { vat: "VAT", tot: "TOT", inc: "Income Tax" };
+  for (const k of ["vat", "tot", "inc"]) {
     if (a[k]?.enabled !== b[k]?.enabled) out.push(`${N[k]}: ${a[k]?.enabled ? "On" : "Off"} → ${b[k]?.enabled ? "On" : "Off"}`);
     if (a[k]?.rate !== b[k]?.rate) out.push(`${N[k]} rate: ${a[k]?.rate}% → ${b[k]?.rate}%`);
     if (a[k]?.from !== b[k]?.from) out.push(`${N[k]} effective: ${a[k]?.from} → ${b[k]?.from}`);
@@ -181,7 +187,7 @@ const diffText = (a = {}, b = {}) => {
   }
   return out.join("; ") || "Saved with no changes";
 };
-const regimeOf = (c) => (c?.vat?.enabled ? "VAT only" : c?.tot?.enabled ? "TOT only" : "Not registered");
+const regimeOf = (c) => [c?.vat?.enabled && "VAT", c?.tot?.enabled && "TOT", c?.inc?.enabled && "Income Tax"].filter(Boolean).join(" + ") || "Not registered";
 
 export const getAudit = async (req, res, next) => {
   try {
