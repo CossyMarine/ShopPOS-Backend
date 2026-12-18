@@ -1,8 +1,9 @@
+// models/TaxConfigVersion.js
 import mongoose from "mongoose";
 
-const regime = (extra = {}) => ({
+const regime = (rate, extra = {}) => ({
   enabled: { type: Boolean, default: false },
-  rate: { type: Number, default: 0, min: 0, max: 100 },
+  rate: { type: Number, default: rate, min: 0, max: 100 },
   from: { type: String, default: "2000-01-01" }, // YYYY-MM-DD, Nairobi
   ...extra,
 });
@@ -10,8 +11,8 @@ const regime = (extra = {}) => ({
 const taxConfigVersionSchema = new mongoose.Schema(
   {
     effectiveFrom: { type: String, required: true, unique: true }, // one version per day
-    vat: regime(16{ priceMode: { type: String, enum: ["exclusive", "inclusive"], default: "exclusive" } }),
-    tot: regime(1.5{ base: { type: String, enum: ["excl", "incl"], default: "excl" } }),
+    vat: regime(16, { priceMode: { type: String, enum: ["exclusive", "inclusive"], default: "exclusive" } }),
+    tot: regime(1.5, { base: { type: String, enum: ["excl", "incl"], default: "excl" } }),
     kraPin: { type: String, default: "" },
     cuSerial: { type: String, default: "" },
     vatThreshold: { type: Number, default: 5_000_000 },
