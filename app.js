@@ -45,6 +45,7 @@ import displayRoutes from "./routes/displayRoutes.js";
 import creditRoutes from "./routes/creditRoutes.js";
 import socketRoutes from "./routes/socketRoutes.js";
 import taxRoutes from "./routes/taxRoutes.js";
+import etimsRoutes from "./routes/etimsRoutes.js";
 
 dotenv.config();
 
@@ -130,6 +131,7 @@ app.use("/api/display", displayRoutes);
 app.use("/api/credits", creditRoutes);
 app.use("/api/socket", socketRoutes);
 app.use("/api/tax", taxRoutes);
+app.use("/api/etims", etimsRoutes);
 
 /* =================================================
    404 + ERROR HANDLING
