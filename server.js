@@ -7,6 +7,7 @@ import { Server } from "socket.io";
 import cron from "node-cron";
 import jwt from "jsonwebtoken";
 import { applyDuePriceSchedules } from "./utils/applyScheduledPriceChanges.js";
+import { runEtimsBatch } from "./utils/etimsWorker.js";
 import { getDisplayState } from "./utils/displayState.js";
 import { checkMpesaConfig } from "./utils/mpesa.js";
 import User from "./models/User.js";
@@ -136,6 +137,18 @@ io.use(async (socket, next) => {
 cron.schedule("* * * * *", () => {
   applyDuePriceSchedules(io).catch((err) => {
     console.error("❌ Failed to apply scheduled price changes:", err);
+    Sentry.captureException(err);
+  });
+});
+
+/* ========================================
+   🧾 eTIMS BATCH
+   Runs every minute — submits pending receipts and credit notes to KRA
+   and retries failed ones that are due (etims.nextAttemptAt).
+======================================== */
+cron.schedule("* * * * *", () => {
+  runEtimsBatch().catch((err) => {
+    console.error("❌ eTIMS batch failed:", err);
     Sentry.captureException(err);
   });
 });
