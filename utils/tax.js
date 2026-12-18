@@ -53,7 +53,7 @@ export const cfgAt = (versions, date) => {
 /* ---------- one line's tax ---------- */
 // ve/vr/pm = the receipt's own VAT snapshot. Without a snapshot, VAT is derived as
 // inclusive at the rate in force that day, only on/after the VAT start date.
-function lineTax({ cls, ve, vr, pm, sum }, cfg, date) {
+export function lineTax({ cls, ve, vr, pm, sum }, cfg, date) {
   if (cls !== "standard") return { net: sum, vat: 0, paid: sum };
   let rate, incl;
   if (ve) { rate = vr; incl = pm === "inclusive"; }
