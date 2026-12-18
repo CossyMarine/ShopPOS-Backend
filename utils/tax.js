@@ -4,6 +4,11 @@ import Receipt from "../models/Receipt.js";
 import GoodsReceipt from "../models/GoodsReceipt.js";
 import AdminSettings from "../models/AdminSettings.js";
 import TaxConfigVersion from "../models/TaxConfigVersion.js";
+import PettyCash from "../models/PettyCash.js";
+import Payslip from "../models/Payslip.js";
+import StockAdjustment from "../models/StockAdjustment.js";
+import Expense from "../models/Expense.js";
+import { costEstimationStages } from "../controllers/analyticsController.js";
 
 export const PIN_RE = /^[AP]\d{9}[A-Z]$/;
 export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -238,9 +243,59 @@ export async function inputVatByMonth(versions, branch, from, to, shares) {
   return out;
 }
 
+/* ---------- income tax: deductible expenses ---------- */
+const incOf = (c) => c?.inc || { enabled: false, rate: 30, from: "2000-01-01" };
+const NO_EXP = { cogs: 0, salaries: 0, petty: 0, writeOff: 0, other: 0, total: 0 };
+const mon = (f) => ({ $dateToString: { format: "%Y-%m", date: f, timezone: TZ } });
+
+// Deductible costs per month. Cost of goods sold is used instead of purchases, so stock is never counted twice.
+export async function expensesByMonth(branch, from, to) {
+  const rg = (f) => ({ [f]: { $gte: startOf(from), $lte: endOf(to) } });
+  const bm = branchMatch(branch);
+  const [cogs, pay, petty, loss, other] = await Promise.all([
+    Receipt.aggregate([
+      { $match: { status: { $in: SOLD }, ...rg("paidAt"), ...bm } },
+      { $unwind: "$items" },
+      { $lookup: { from: "products", localField: "items.productId", foreignField: "_id", as: "product" } },
+      { $unwind: { path: "$product", preserveNullAndEmptyArrays: true } },
+      ...costEstimationStages(),
+      { $group: { _id: mon("$paidAt"), v: { $sum: "$lineCost" } } },
+    ]),
+    Payslip.aggregate([
+      { $match: { status: "paid", ...rg("disbursedAt"), ...bm } },
+      { $group: { _id: mon("$disbursedAt"), v: { $sum: { $subtract: [
+        { $add: ["$baseEarnings", { $ifNull: ["$extraEarnings", 0] }, { $ifNull: ["$commission", 0] }] },
+        { $ifNull: ["$leaveDeduction", 0] }] } } } },
+    ]),
+    PettyCash.aggregate([
+      { $match: rg("createdAt") },
+      { $lookup: { from: "shifts", localField: "shift", foreignField: "_id", as: "s" } },
+      { $unwind: "$s" },
+      ...(branch ? [{ $match: { "s.branch": oid(branch) } }] : []),
+      { $group: { _id: mon("$createdAt"), v: { $sum: "$amount" } } },
+    ]),
+    StockAdjustment.aggregate([
+      { $match: { status: "approved", ...rg("reviewedAt"), ...bm } },
+      { $group: { _id: mon("$reviewedAt"), v: { $sum: { $ifNull: ["$costImpact", 0] } } } },
+    ]),
+    Expense.aggregate([
+      { $match: { deductible: true, ...rg("date"), ...bm } },
+      { $group: { _id: mon("$date"), v: { $sum: "$amount" } } },
+    ]),
+  ]);
+  const out = {};
+  const add = (list, k) => list.forEach((x) => { (out[x._id] ||= { ...NO_EXP })[k] += x.v; });
+  add(cogs, "cogs"); add(pay, "salaries"); add(petty, "petty"); add(loss, "writeOff"); add(other, "other");
+  for (const o of Object.values(out)) {
+    o.total = o.cogs + o.salaries + o.petty + o.writeOff + o.other;
+    for (const k of Object.keys(o)) o[k] = r2(o[k]);
+  }
+  return out;
+}
+
 /* ---------- months, rolling 12 months, alerts ---------- */
 const SUM = ["receipts", "sub", "gross", "net", "vat", "vatT", "std", "zero", "exempt", "tot", "totT", "owed", "synced", "pend"];
-export function groupMonths(days, input, shares) {
+export function groupMonths(days, input, shares, exp = {}, versions = []) {
   const m = {};
   for (const d of days) {
     const k = d.date.slice(0, 7);
@@ -256,7 +311,15 @@ export function groupMonths(days, input, shares) {
       const i = input[o.month] || empty, r = { ...o };
       SUM.forEach((f) => (r[f] = r2(o[f])));
       PAYK.forEach((p) => (r.pay[p] = r2(o.pay[p])));
-      return { ...r, share: shares[o.month] ?? 1, input: i, payable: r2(o.vat - i.allowable) };
+      const e = exp[o.month] || NO_EXP, end = monthEnd(o.month);
+      const cfg = versions.length ? cfgAt(versions, end) : null, inc = incOf(cfg);
+      const profit = r2(r.net - e.total);
+      const raw = rnd((Math.max(0, profit) * inc.rate) / 100, cfg?.rounding);
+      const on = inc.enabled && inc.from <= end;
+      return {
+        ...r, share: shares[o.month] ?? 1, input: i, payable: r2(o.vat - i.allowable),
+        expenses: e, profit, inc: on ? raw : 0, incT: on ? 0 : raw,
+      };
     });
 }
 
@@ -289,6 +352,7 @@ export function thresholdAlerts(R, cfg) {
     if (R.gross >= cfg.totCeiling) out.push({ level: "bad", title: "TOT ceiling exceeded", text: `Rolling 12-month sales ${k(R.gross)} reach ${k(cfg.totCeiling)}. TOT may no longer apply to you.` });
     else if (R.gross < cfg.totFloor) out.push({ level: "warn", title: "Below the TOT band", text: `Rolling 12-month sales ${k(R.gross)} are under ${k(cfg.totFloor)}. Confirm TOT eligibility.` });
   }
+  if (cfg.tot.enabled && cfg.inc?.enabled) out.push({ level: "warn", title: "Check your tax regime", text: "TOT is normally charged instead of Income Tax. Confirm with your accountant before filing." });
   return out;
 }
 
@@ -297,6 +361,7 @@ export async function buildSummary(versions, branch, whatIf = false) {
   const days = await daysBetween(versions, branch, from, today, { whatIf });
   const shares = monthShares(days);
   const input = await inputVatByMonth(versions, branch, from, today, shares);
+  const exp = await expensesByMonth(branch, from, today);
   const config = cfgAt(versions, today), rolling = rollingTotals(days, today);
-  return { config, rolling, alerts: thresholdAlerts(rolling, config), months: groupMonths(days, input, shares) };
+  return { config, rolling, alerts: thresholdAlerts(rolling, config), months: groupMonths(days, input, shares, exp, versions) };
 }
